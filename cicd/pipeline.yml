@@ -1,0 +1,243 @@
+name: Azure Databricks Platform CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  TF_ENV:         dev
+  TF_WORKING_DIR: terraform/environments/dev
+  ARM_CLIENT_ID:           ${{ secrets.AZURE_CLIENT_ID }}
+  ARM_CLIENT_SECRET:       ${{ secrets.AZURE_CLIENT_SECRET }}
+  ARM_SUBSCRIPTION_ID:     ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  ARM_TENANT_ID:           ${{ secrets.AZURE_TENANT_ID }}
+  DATABRICKS_HOST:         ${{ secrets.DATABRICKS_HOST }}
+  DATABRICKS_TOKEN:        ${{ secrets.DATABRICKS_TOKEN }}
+
+jobs:
+  # ─── Job 1: Terraform Validate ──────────────────────────────────
+  terraform-validate:
+    name: Terraform Validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.7.x"
+
+      - name: Terraform Init (no backend)
+        run: terraform init -backend=false
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+      - name: Terraform Validate
+        run: terraform validate
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive terraform/
+
+  # ─── Job 2: Security Scan ───────────────────────────────────────
+  security-scan:
+    name: IaC Security Scan
+    runs-on: ubuntu-latest
+    needs: terraform-validate
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkov IaC Security Scan
+        uses: bridgecrewio/checkov-action@master
+        with:
+          directory: terraform/
+          framework: terraform
+          output_format: sarif
+          output_file_path: checkov-results.sarif
+          soft_fail: false
+          skip_check: "CKV_AZURE_35"  # Storage public access — dev only
+
+      - name: Upload Checkov SARIF
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: checkov-results.sarif
+
+      - name: Python Linting
+        run: |
+          pip install ruff
+          ruff check databricks/ tests/
+          ruff format --check databricks/ tests/
+
+  # ─── Job 3: Unit Tests ──────────────────────────────────────────
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    needs: terraform-validate
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install pytest pyspark==3.5.0 delta-spark==3.0.0
+
+      - name: Run tests
+        run: pytest tests/ -v --tb=short
+
+  # ─── Job 4: Terraform Plan ──────────────────────────────────────
+  terraform-plan:
+    name: Terraform Plan
+    runs-on: ubuntu-latest
+    needs: [security-scan, unit-tests]
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.7.x"
+
+      - name: Terraform Init
+        run: terraform init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+      - name: Terraform Plan
+        run: terraform plan -out=tfplan -no-color
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+      - name: Post Plan to PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const plan = require('child_process').execSync(
+              'terraform show -no-color tfplan',
+              { cwd: '${{ env.TF_WORKING_DIR }}' }
+            ).toString();
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `## Terraform Plan\n\`\`\`terraform\n${plan.slice(0, 60000)}\n\`\`\``
+            });
+
+  # ─── Job 5: Deploy Infrastructure ───────────────────────────────
+  deploy-infrastructure:
+    name: Deploy to Azure (main only)
+    runs-on: ubuntu-latest
+    needs: [security-scan, unit-tests]
+    if: github.ref == 'refs/heads/main'
+    environment: dev
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.7.x"
+
+      - name: Terraform Init
+        run: terraform init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+      - name: Terraform Apply
+        run: terraform apply -auto-approve
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+  # ─── Job 6: Deploy Databricks Jobs ──────────────────────────────
+  deploy-databricks:
+    name: Deploy Databricks Jobs
+    runs-on: ubuntu-latest
+    needs: deploy-infrastructure
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Databricks CLI
+        run: pip install databricks-cli==0.18.0
+
+      - name: Configure Databricks CLI
+        run: |
+          databricks configure --token <<EOF
+          ${{ env.DATABRICKS_HOST }}
+          ${{ env.DATABRICKS_TOKEN }}
+          EOF
+
+      - name: Upload pipeline scripts
+        run: |
+          databricks fs cp databricks/pipelines/bronze_ingestion.py \
+            dbfs:/platform-poc/pipelines/bronze_ingestion.py --overwrite
+          databricks fs cp databricks/governance/cost_monitor.py \
+            dbfs:/platform-poc/governance/cost_monitor.py --overwrite
+
+      - name: Create or update Bronze Ingestion job
+        run: |
+          databricks jobs create --json '{
+            "name": "bronze-ingestion-poc",
+            "tasks": [{
+              "task_key": "ingest",
+              "spark_python_task": {
+                "python_file": "dbfs:/platform-poc/pipelines/bronze_ingestion.py",
+                "parameters": [
+                  "--source_path", "abfss://raw@pocstorage.dfs.core.windows.net/events/",
+                  "--target_catalog", "raw",
+                  "--target_schema", "bronze",
+                  "--target_table", "events",
+                  "--checkpoint_path", "abfss://checkpoints@pocstorage.dfs.core.windows.net/events/"
+                ]
+              },
+              "new_cluster": {
+                "spark_version": "14.3.x-scala2.12",
+                "node_type_id": "Standard_DS3_v2",
+                "autoscale": {"min_workers": 1, "max_workers": 4},
+                "azure_attributes": {"availability": "SPOT_WITH_FALLBACK_AZURE"},
+                "autotermination_minutes": 20
+              }
+            }],
+            "schedule": {
+              "quartz_cron_expression": "0 0 6 * * ?",
+              "timezone_id": "Europe/London"
+            }
+          }' || databricks jobs reset --job-id $(databricks jobs list --output json | python -c "import sys,json; jobs=json.load(sys.stdin)['jobs']; [print(j['job_id']) for j in jobs if j['settings']['name']=='bronze-ingestion-poc']") --json '{}'
+
+  # ─── Job 7: Smoke Test ──────────────────────────────────────────
+  verify:
+    name: Post-Deploy Smoke Test
+    runs-on: ubuntu-latest
+    needs: deploy-databricks
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify workspace is reachable
+        run: |
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer $DATABRICKS_TOKEN" \
+            "$DATABRICKS_HOST/api/2.0/clusters/list")
+          if [ "$STATUS" != "200" ]; then
+            echo "Workspace health check failed: HTTP $STATUS"
+            exit 1
+          fi
+          echo "Workspace reachable: HTTP $STATUS"
+
+      - name: Verify cluster policies exist
+        run: |
+          POLICIES=$(curl -s \
+            -H "Authorization: Bearer $DATABRICKS_TOKEN" \
+            "$DATABRICKS_HOST/api/2.0/policies/clusters/list")
+          echo "$POLICIES" | python -c "
+          import sys, json
+          data = json.load(sys.stdin)
+          names = [p['name'] for p in data.get('policies', [])]
+          assert any('batch-jobs' in n for n in names), f'batch-jobs policy missing. Found: {names}'
+          print('Cluster policies verified:', names)
+          "
